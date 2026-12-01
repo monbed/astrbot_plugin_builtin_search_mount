@@ -2,6 +2,22 @@
 
 本项目的所有重要变更都会记录在此文件中。
 
+## [1.2.0] - 2026-12-02
+
+### 变更
+
+- 不再自动勾选框架已挂载的工具，只在说明中标注“框架已挂载”；勾选完全由用户决定，插件处理请求时不再改写和保存配置。配置项更名为“额外挂载的内置搜索工具”。
+- 升级后首次加载时，会取消旧版本自动勾选的工具，只保留手动添加的。默认引擎的工具仍由框架挂载；如果希望切换默认引擎后仍保留原引擎的工具，请手动勾选。
+
+### 新增
+
+- 在 WebChat 中，补挂载的搜索工具也会得到框架的引用标注提示。此前默认引擎为 Firecrawl 时，补挂载的工具没有引用标注。
+
+### 优化
+
+- 每次请求不再重新创建工具和查询框架的默认挂载：工具在加载时创建一次、请求时复制；“框架已挂载”的标注只在框架的搜索提供商设置变化后重新计算。在 AstrBot 4.30.0 上，创建一个内置搜索工具约需 6 毫秒。
+- 新增对照真实 AstrBot 模块的测试（未安装 AstrBot 时自动跳过）。
+
 ## [1.1.0] - 2026-12-02
 
 > 本版本起最低要求 AstrBot 4.30.0。仍在使用 4.28 / 4.29 的用户请停留在 1.0.2。
@@ -50,6 +66,8 @@
 
 - 首次发布：动态读取框架内置搜索工具，可多选并在 LLM 请求中同时挂载。
 
-[1.0.2]: https://github.com/monbed/astrbot_plugin_builtin_search_mount/compare/1cab7982e9e0bd31b838c10f55078d5e469e4042...main
+[1.2.0]: https://github.com/monbed/astrbot_plugin_builtin_search_mount/compare/aab5bbc058b428f5bce02dc153466a95d206538b...main
+[1.1.0]: https://github.com/monbed/astrbot_plugin_builtin_search_mount/compare/1a0e6744c38393788bc00d09e98cb1bf4fca7c4c...aab5bbc058b428f5bce02dc153466a95d206538b
+[1.0.2]: https://github.com/monbed/astrbot_plugin_builtin_search_mount/compare/1cab7982e9e0bd31b838c10f55078d5e469e4042...1a0e6744c38393788bc00d09e98cb1bf4fca7c4c
 [1.0.1]: https://github.com/monbed/astrbot_plugin_builtin_search_mount/commit/1cab7982e9e0bd31b838c10f55078d5e469e4042
 [1.0.0]: https://github.com/monbed/astrbot_plugin_builtin_search_mount/commit/aebb251bbe375fdca91acf5f8b92525fd7cd3ce9

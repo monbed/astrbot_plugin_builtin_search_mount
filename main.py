@@ -1,221 +1,203 @@
-from collections.abc import Mapping
+"""Mount extra built-in web search tools next to AstrBot's default engine."""
+
+import copy
 from importlib import import_module
+from types import ModuleType
 
 from astrbot.api import AstrBotConfig, FunctionTool, ToolSet, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star
 
-# AstrBot has no public API for its native search tools, so two internal
-# modules of the v4.30.0 agent runtime are used (see metadata.yaml for the
-# version floor). They are imported lazily and every use is guarded: if a later
-# release moves them, the plugin logs the problem and stops mounting instead of
-# failing to load.
+# AstrBot offers no public API for its built-in search tools, so two modules of
+# the agent runtime introduced in v4.30.0 are used (metadata.yaml sets that
+# floor). A later release may move them: they are imported when the plugin
+# starts, and a failure is logged and only switches off what depends on them.
 _TOOLS_MODULE = "astrbot.core.astr_agent_runtime.tools.web_search_tools"
 _MOUNT_MODULE = "astrbot.core.astr_agent_runtime.main_agent.web_search"
-_FRAMEWORK_PREFIX = "框架已挂载 · "
+_MOUNTED_MARK = "框架已挂载 · "
 
 
-def _names(value: object) -> list[str]:
-    """Return the distinct tool names of a saved list setting, in order."""
-    if not isinstance(value, list):
-        return []
-    return list(dict.fromkeys(name for name in value if isinstance(name, str) and name))
+def _native_search_on(profile: dict) -> bool:
+    """Return whether a framework profile runs AstrBot's own agent with web search.
 
-
-def _search_enabled(profile: object) -> bool:
-    """Return whether a framework profile runs the native agent with web search.
-
-    Third-party runtimes (Dify, Coze, ...) also trigger ``on_llm_request`` but
-    never execute AstrBot tools, so the runtime has to be checked as well.
+    Both settings are read the way the framework reads them. Third-party
+    runtimes (Dify, Coze, ...) also fire ``on_llm_request`` but ignore tools.
     """
-    if not isinstance(profile, Mapping):
-        return False
-    agent = profile.get("agent")
-    settings = profile.get("provider_settings")
-    return (
-        isinstance(agent, Mapping)
-        and isinstance(settings, Mapping)
-        and agent.get("runtime") == "astrbot"
-        and bool(settings.get("web_search"))
+    agent = profile.get("agent") or {}
+    settings = profile.get("provider_settings") or {}
+    return agent.get("runtime", "astrbot") == "astrbot" and bool(
+        settings.get("web_search")
     )
 
 
-class _NoPlatform:
-    """Stand-in for the event argument of the framework's search registration.
+class _NoEvent:
+    """Passed where the framework's search registration expects the event.
 
-    ``apply_web_search`` only asks it for the platform name, to decide whether
-    WebChat citation instructions are needed. It is never dispatched as an event.
+    The registration only asks it for the platform name, to decide whether to
+    return WebChat citation instructions; a probe wants none.
     """
 
     def get_platform_name(self) -> str:
-        """Report no platform, so no citation instructions are produced."""
+        """Name no platform."""
         return ""
 
 
 class Main(Star):
-    """Mount manually selected native search tools alongside the default engine."""
+    """Let the user pick built-in search tools to mount besides the default engine."""
 
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
         self.config = config
-        self._tools: dict[str, type[FunctionTool]] | None = None
-        self._descriptions: dict[str, str] = {}
-        self._reported: set[str] = set()
+        self._tools: dict[str, FunctionTool] = {}
+        self._framework: ModuleType | None = None
+        self._marked_providers: list[str] | None = None
 
     async def initialize(self) -> None:
-        """Fill the configuration choices once the plugin is loaded."""
-        await self._refresh()
-
-    def _report_once(self, key: str, message: str) -> None:
-        """Log a discovery failure with its traceback, but only the first time.
-
-        The refresh runs on every LLM request, so an internal API that has
-        moved would otherwise print a traceback for every chat message.
-        """
-        if key not in self._reported:
-            self._reported.add(key)
-            logger.error(message, exc_info=True)
-
-    def _native_tools(self) -> dict[str, type[FunctionTool]]:
-        """Return the framework's search tool classes indexed by tool name.
-
-        The classes cannot change while AstrBot is running, so the result is
-        kept after the first successful lookup.
-        """
-        if self._tools is None:
+        """Find the framework's search tools and list them on the settings page."""
+        await self._migrate_selection()
+        try:
             module = import_module(_TOOLS_MODULE)
-            tools: dict[str, type[FunctionTool]] = {}
-            descriptions: dict[str, str] = {}
             for item in vars(module).values():
                 if (
                     isinstance(item, type)
                     and item.__module__ == module.__name__
                     and issubclass(item, FunctionTool)
                 ):
-                    sample = item()
-                    tools[sample.name] = item
-                    descriptions[sample.name] = sample.description or ""
-            if not tools:
-                raise RuntimeError(f"{_TOOLS_MODULE} 中没有找到搜索工具")
-            self._tools, self._descriptions = tools, descriptions
-        return self._tools
+                    tool = item()
+                    self._tools[tool.name] = tool
+            if not self._tools:
+                raise LookupError(f"{_TOOLS_MODULE} 中没有搜索工具")
+        except Exception as exc:
+            self._tools.clear()
+            logger.error(
+                f"读取 AstrBot 内置搜索工具失败，本插件不会挂载任何工具。"
+                f"当前 AstrBot 版本可能需要更新的插件版本：{exc}",
+                exc_info=True,
+            )
+            return
+        try:
+            self._framework = import_module(_MOUNT_MODULE)
+        except Exception as exc:
+            self._stop_using_framework(exc)
+        self._refresh_marks()
+        logger.info(f"已读取 {len(self._tools)} 个 AstrBot 内置搜索工具。")
 
-    def _framework_defaults(self, tools: Mapping[str, object]) -> set[str]:
-        """Return the tools the framework mounts in every search-enabled profile.
+    async def _migrate_selection(self) -> None:
+        """Uncheck the tools that versions before 1.2.0 checked automatically.
 
-        The framework's own registration is asked, so the plugin does not keep
-        a second provider-to-tools table that could drift from it.
+        Those versions checked the framework's own tools for the user and
+        remembered them in ``_framework_tools``. Left checked, they would now
+        stay mounted after the user switches the default engine.
         """
-        profiles = [
-            profile
-            for profile in self.context.astrbot_config_mgr.confs.values()
-            if _search_enabled(profile)
+        automatic = self.config.get("_framework_tools")
+        if not automatic:
+            return
+        self.config["tools"] = [
+            name for name in self.config.get("tools") or [] if name not in automatic
         ]
-        if not profiles:
-            return set()
-        apply_web_search = import_module(_MOUNT_MODULE).apply_web_search
-        provided = set(tools)
-        for profile in profiles:
-            probe = ProviderRequest()
-            apply_web_search(probe, profile["provider_settings"], _NoPlatform())
-            mounted = probe.func_tool.tools if probe.func_tool else []
-            provided &= {tool.name for tool in mounted}
-        return provided
+        self.config["_framework_tools"] = []
+        try:
+            await self.config.save_config_async()
+        except Exception as exc:
+            logger.warning(
+                f"保存插件配置失败，下次加载时会重新迁移：{exc}", exc_info=True
+            )
 
-    async def _refresh(self) -> dict[str, type[FunctionTool]]:
-        """Update the configuration choices and the framework-mounted marks.
+    def _stop_using_framework(self, exc: Exception) -> None:
+        """Give up on the framework's registration after it failed once.
 
-        Returns:
-            The native search tool classes by name, or an empty dict when the
-            framework's tools cannot be found. Failures are logged, not raised,
-            so neither plugin loading nor the LLM request is interrupted.
+        Only the marks and the citation instructions depend on it, so the
+        selected tools are still mounted.
         """
-        try:
-            tools = self._native_tools()
-        except Exception as exc:
-            self._report_once(
-                "tools", f"读取框架内置搜索工具失败，本插件暂不挂载工具: {exc}"
-            )
-            return {}
+        self._framework = None
+        logger.warning(
+            f"AstrBot 的搜索挂载逻辑与本插件预期不一致，已停用“框架已挂载”标记"
+            f"和 WebChat 引用提示，已勾选的工具照常挂载：{exc}",
+            exc_info=True,
+        )
 
-        previous = _names(self.config.get("_framework_tools"))
-        try:
-            provided = self._framework_defaults(tools)
-        except Exception as exc:
-            # The marks are informational only: keep the saved ones and go on,
-            # the selected tools can still be mounted.
-            self._report_once(
-                "defaults",
-                f"无法判断框架默认挂载的搜索工具，已勾选的工具仍会挂载: {exc}",
-            )
-            provided = set(previous)
+    def _refresh_marks(self) -> None:
+        """Mark, on the settings page, the tools the framework mounts by itself.
 
-        names = sorted(tools)
-        schema = getattr(self.config, "schema", None)
-        field = schema.get("tools") if isinstance(schema, Mapping) else None
-        if isinstance(field, dict):
-            field["options"] = names
-            field["subtitles"] = [
-                (_FRAMEWORK_PREFIX if name in provided else "")
-                + self._descriptions[name]
-                for name in names
+        The selection applies to every profile, so a tool is marked only when
+        all profiles with native search mount it. The framework's registration
+        is asked which tools those are, so no provider-to-tools table is kept
+        here. It is asked again only when the profiles' providers have changed.
+        """
+        mounted: set[str] = set()
+        try:
+            settings = [
+                profile["provider_settings"]
+                for profile in self.context.astrbot_config_mgr.confs.values()
+                if _native_search_on(profile)
             ]
+            providers = sorted(str(item.get("websearch_provider")) for item in settings)
+            if providers == self._marked_providers:
+                return
+            self._marked_providers = providers
+            if self._framework and settings:
+                mounted = set(self._tools)
+                for item in settings:
+                    probe = ProviderRequest()
+                    self._framework.apply_web_search(probe, item, _NoEvent())
+                    mounted &= {tool.name for tool in probe.func_tool or ()}
+        except Exception as exc:
+            mounted = set()
+            self._stop_using_framework(exc)
 
-        # The selection is global, so only tools every profile mounts are
-        # marked. Marked tools stay checked even if the user unchecks them, and
-        # are unchecked again once the framework stops mounting them.
-        locked = sorted(provided)
-        selected = [
-            name
-            for name in _names(self.config.get("tools"))
-            if name not in previous and name not in provided
-        ] + locked
-        if selected != self.config.get("tools") or locked != self.config.get(
-            "_framework_tools"
-        ):
-            self.config["tools"] = selected
-            self.config["_framework_tools"] = locked
-            try:
-                await self.config.save_config_async()
-            except Exception as exc:
-                logger.warning(f"保存插件配置失败: {exc}", exc_info=True)
-        return tools
+        names = sorted(self._tools)
+        field = self.config.schema["tools"]
+        field["options"] = names
+        field["subtitles"] = [
+            (_MOUNTED_MARK if name in mounted else "") + self._tools[name].description
+            for name in names
+        ]
 
     @filter.on_llm_request()
     async def mount_search_tools(
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
-        """Add the selected native tools that this request does not have yet.
+        """Add the selected search tools that this request does not have yet.
 
         Args:
-            event: Message whose session determines the framework configuration.
+            event: Message whose session determines the framework profile.
             req: Request whose tool pool receives the selected tools.
         """
-        tools = await self._refresh()
-        selected = [name for name in _names(self.config.get("tools")) if name in tools]
-        if not selected:
+        if not self._tools:
+            return
+        if self._framework:
+            self._refresh_marks()
+        profile = self.context.get_config(umo=event.unified_msg_origin)
+        if not _native_search_on(profile):
             return
 
-        try:
-            profile = self.context.get_config(umo=event.unified_msg_origin)
-        except Exception as exc:
-            logger.warning(f"读取会话框架配置失败: {exc}", exc_info=True)
-            return
-        if not _search_enabled(profile):
-            return
-
-        # Sessions may use profiles with different default engines, so the
-        # request's actual tool pool decides what is missing, not the marks.
-        for name in selected:
+        added = False
+        for name in self.config.get("tools") or []:
+            if not isinstance(name, str) or name not in self._tools:
+                continue
             if req.func_tool is None:
                 req.func_tool = ToolSet()
-            elif req.func_tool.get_tool(name) is not None:
-                continue
-            # A new instance per request, as the framework does for its default
-            # engine: nothing a hook changes on it can leak into other sessions.
-            # The tool reads its API keys from the calling session when it runs.
-            req.func_tool.add_tool(tools[name]())
+            if req.func_tool.get_tool(name) is None:
+                # Creating a tool validates its schema, which takes several
+                # milliseconds, so the one made at startup is copied instead.
+                # Each request still owns its tool objects, like the ones the
+                # framework mounts. API keys are read from the calling session
+                # when the tool runs.
+                req.func_tool.add_tool(copy.deepcopy(self._tools[name]))
+                added = True
+        if added and self._framework:
+            # The framework decided on citation instructions before this hook
+            # ran, from the tools it mounted itself. Ask again now that more
+            # tools are present; nothing is returned when the instructions are
+            # not needed or already in the prompt.
+            try:
+                instructions = self._framework._get_citation_instructions(event, req)
+            except Exception as exc:
+                self._stop_using_framework(exc)
+            else:
+                if instructions:
+                    req.system_prompt = f"{req.system_prompt or ''}{instructions}"
 
     async def terminate(self) -> None:
-        """Nothing to release; tools are only added per request."""
+        """Nothing to release; tools are only added to individual requests."""

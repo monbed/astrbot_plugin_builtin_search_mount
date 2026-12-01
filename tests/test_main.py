@@ -1,7 +1,7 @@
-"""Offline tests for the plugin against the AstrBot v4.30.0 interfaces it uses.
+"""Tests of the plugin's own logic against stand-ins for the framework.
 
-The fixtures stand in for the framework modules, so neither AstrBot, provider
-credentials nor network access are needed.
+They run without AstrBot installed. ``test_with_astrbot.py`` checks the same
+plugin against the real framework modules.
 """
 
 import importlib.util
@@ -11,36 +11,23 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-RUNTIME_TOOLS = "astrbot.core.astr_agent_runtime.tools.web_search_tools"
-RUNTIME_SEARCH = "astrbot.core.astr_agent_runtime.main_agent.web_search"
+TOOLS_MODULE = "astrbot.core.astr_agent_runtime.tools.web_search_tools"
+MOUNT_MODULE = "astrbot.core.astr_agent_runtime.main_agent.web_search"
 PLUGIN_PATH = Path(__file__).resolve().parents[1] / "main.py"
 
-# Default tools per provider, as registered by v4.30.0 main_agent/web_search.py.
-PROVIDER_TOOLS = {
+DEFAULT_TOOLS = {
     "tavily": ("web_search_tavily", "tavily_extract_web_page"),
-    "bocha": ("web_search_bocha",),
-    "brave": ("web_search_brave",),
-    "firecrawl": ("web_search_firecrawl", "firecrawl_extract_web_page"),
-    "baidu_ai_search": ("web_search_baidu",),
-    "exa": ("web_search_exa", "exa_get_contents"),
-    "anysearch": ("web_search_anysearch",),
-    "deepseek": ("web_search_deepseek", "deepseek_fetch_web_page"),
-    "serpapi": (
-        "web_search_serpapi",
-        "news_search_serpapi",
-        "image_search_serpapi",
-        "finance_search_serpapi",
-        "scholar_search_serpapi",
-    ),
+    "exa": ("web_search_exa",),
+    "firecrawl": ("web_search_firecrawl",),
 }
-ALL_TOOL_NAMES = tuple(name for names in PROVIDER_TOOLS.values() for name in names)
+ALL_TOOLS = sorted(name for names in DEFAULT_TOOLS.values() for name in names)
+CITED_TOOLS = {"web_search_tavily", "web_search_exa"}
+CITATION = "\nCite search results.\n"
 
 
 class FakeTool:
-    """The parts of FunctionTool the plugin reads."""
-
     name = ""
-    description = "Native search tool"
+    description = "A search tool"
 
     def __init__(self, name=None):
         if name is not None:
@@ -48,8 +35,6 @@ class FakeTool:
 
 
 class FakeToolSet:
-    """The ToolSet operations the plugin and the registration helper use."""
-
     def __init__(self, tools=None):
         self.tools = list(tools or [])
 
@@ -63,380 +48,330 @@ class FakeToolSet:
     def names(self):
         return [tool.name for tool in self.tools]
 
+    def __iter__(self):
+        return iter(self.tools)
+
     def __bool__(self):
         return bool(self.tools)
 
 
 class FakeRequest:
-    """A request with unrelated fields, to detect accidental rewrites."""
-
-    def __init__(self, func_tool=None):
+    def __init__(self, func_tool=None, system_prompt=""):
         self.func_tool = func_tool
+        self.system_prompt = system_prompt
         self.prompt = "question"
-        self.system_prompt = "stable system prompt"
-        self.contexts = [{"role": "user", "content": "history"}]
-        self.conversation = object()
+        self.contexts = [{"role": "user", "content": "earlier"}]
 
 
 class FakeStar:
-    """Accepts only the context, like the real base class is called."""
-
     def __init__(self, context):
         self.context = context
 
 
 class FakeConfig(dict):
-    """Plugin configuration with a schema and asynchronous saving."""
-
-    def __init__(self, tools=None, framework_tools=None):
-        super().__init__(
-            tools=[] if tools is None else tools,
-            _framework_tools=[] if framework_tools is None else framework_tools,
-        )
+    def __init__(self, tools=(), framework_tools=()):
+        super().__init__(tools=list(tools), _framework_tools=list(framework_tools))
         self.schema = {"tools": {"options": [], "subtitles": []}}
         self.save_config_async = AsyncMock(return_value=True)
 
 
-def profile(provider="tavily", *, enabled=True, runtime="astrbot"):
-    """Build a framework profile shaped like v4.30.0 DEFAULT_CONFIG."""
+def profile(provider="tavily", *, search=True, runtime="astrbot"):
     return {
-        "agent": {"runtime": runtime, "config": {}},
-        "provider_settings": {"web_search": enabled, "websearch_provider": provider},
+        "agent": {"runtime": runtime},
+        "provider_settings": {"web_search": search, "websearch_provider": provider},
     }
 
 
-def event(umo="platform:GroupMessage:group", platform="qq"):
-    """Build an event with the fields the plugin and the helper read."""
-    return SimpleNamespace(unified_msg_origin=umo, get_platform_name=lambda: platform)
+def event(platform="aiocqhttp"):
+    return SimpleNamespace(
+        unified_msg_origin="bot:GroupMessage:1", get_platform_name=lambda: platform
+    )
 
 
 def module(name, **members):
-    """Create an importable fixture module."""
     result = ModuleType(name)
     result.__dict__.update(members)
     return result
 
 
-def fixture_modules(layout, logger):
-    """Build the framework modules; ``layout="missing"`` omits the runtime."""
-    modules = {}
-    for name in (
-        "astrbot",
-        "astrbot.api",
-        "astrbot.core",
-        "astrbot.core.astr_agent_runtime",
-        "astrbot.core.astr_agent_runtime.tools",
-        "astrbot.core.astr_agent_runtime.main_agent",
-    ):
-        modules[name] = module(name, __path__=[])
-    modules["astrbot.api"].__dict__.update(
-        AstrBotConfig=FakeConfig,
-        FunctionTool=FakeTool,
-        ToolSet=FakeToolSet,
-        logger=logger,
-    )
-    modules["astrbot.api.event"] = module(
-        "astrbot.api.event",
-        AstrMessageEvent=SimpleNamespace,
-        filter=SimpleNamespace(on_llm_request=lambda **kwargs: lambda func: func),
-    )
-    modules["astrbot.api.provider"] = module(
-        "astrbot.api.provider", ProviderRequest=FakeRequest
-    )
-    modules["astrbot.api.star"] = module(
-        "astrbot.api.star", Context=SimpleNamespace, Star=FakeStar
-    )
-    classes = {
-        name: type(
-            "Native" + name.title().replace("_", ""),
-            (FakeTool,),
-            {"name": name, "__module__": RUNTIME_TOOLS},
-        )
-        for name in ALL_TOOL_NAMES
-    }
-    if layout == "missing":
-        modules[RUNTIME_TOOLS] = None
-        modules[RUNTIME_SEARCH] = None
-        return modules, classes
+class PluginTests(unittest.IsolatedAsyncioTestCase):
+    def load(self, *, profiles=None, tools=(), framework_tools=(), framework=True):
+        """Import the plugin against stand-in framework modules and build it."""
+        self.logger = Mock()
+        self.classes = {
+            name: type(name, (FakeTool,), {"name": name, "__module__": TOOLS_MODULE})
+            for name in ALL_TOOLS
+        }
 
-    tools_module = module(
-        RUNTIME_TOOLS,
-        FunctionTool=FakeTool,
-        SearchResult=SimpleNamespace,
-        # Imported into the module, but defined elsewhere: not a search tool.
-        ImportedTool=type("ImportedTool", (FakeTool,), {"name": "imported_tool"}),
-        # A second name for the same class must not produce a second option.
-        Alias=classes["web_search_tavily"],
-        **{tool_class.__name__: tool_class for tool_class in classes.values()},
-    )
-    modules[RUNTIME_TOOLS] = tools_module
+        def citation_instructions(source, req):
+            cited = CITED_TOOLS.intersection(req.func_tool.names())
+            wanted = source.get_platform_name() == "webchat" and cited
+            return CITATION if wanted and CITATION not in req.system_prompt else ""
 
-    def apply_web_search(req, settings, source_event):
-        if settings.get("web_search", False):
+        def apply_web_search(req, settings, source):
             if req.func_tool is None:
                 req.func_tool = FakeToolSet()
-            for name in PROVIDER_TOOLS.get(settings.get("websearch_provider"), ()):
-                req.func_tool.add_tool(classes[name]())
-        source_event.get_platform_name()
-        return ""
+            for name in DEFAULT_TOOLS[settings["websearch_provider"]]:
+                req.func_tool.add_tool(self.classes[name]())
+            return citation_instructions(source, req)
 
-    modules[RUNTIME_SEARCH] = module(
-        RUNTIME_SEARCH, apply_web_search=Mock(side_effect=apply_web_search)
-    )
-    return modules, classes
-
-
-class PluginTests(unittest.IsolatedAsyncioTestCase):
-    def load(self, layout="runtime", configs=None, selected=None, locked=None):
-        self.logger = Mock()
-        self.modules, self.classes = fixture_modules(layout, self.logger)
-        patcher = patch.dict(sys.modules, self.modules)
+        self.apply_web_search = Mock(side_effect=apply_web_search)
+        self.citation_instructions = Mock(side_effect=citation_instructions)
+        modules = {
+            "astrbot": module("astrbot", __path__=[]),
+            "astrbot.api": module(
+                "astrbot.api",
+                AstrBotConfig=FakeConfig,
+                FunctionTool=FakeTool,
+                ToolSet=FakeToolSet,
+                logger=self.logger,
+            ),
+            "astrbot.api.event": module(
+                "astrbot.api.event",
+                AstrMessageEvent=SimpleNamespace,
+                filter=SimpleNamespace(on_llm_request=lambda: lambda func: func),
+            ),
+            "astrbot.api.provider": module(
+                "astrbot.api.provider", ProviderRequest=FakeRequest
+            ),
+            "astrbot.api.star": module(
+                "astrbot.api.star", Context=SimpleNamespace, Star=FakeStar
+            ),
+            # None makes the import fail, as it would after a framework change.
+            TOOLS_MODULE: None,
+            MOUNT_MODULE: module(
+                MOUNT_MODULE,
+                apply_web_search=self.apply_web_search,
+                _get_citation_instructions=self.citation_instructions,
+            ),
+        }
+        if framework:
+            modules[TOOLS_MODULE] = module(
+                TOOLS_MODULE,
+                # Neither of these two is a search tool defined by the module.
+                FunctionTool=FakeTool,
+                Imported=type("Imported", (FakeTool,), {"name": "imported"}),
+                **self.classes,
+            )
+        patcher = patch.dict(sys.modules, modules)
         patcher.start()
         self.addCleanup(patcher.stop)
+
         spec = importlib.util.spec_from_file_location("plugin_under_test", PLUGIN_PATH)
-        self.plugin_module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.plugin_module)
-        self.config = FakeConfig(selected, locked)
-        self.profiles = configs if configs is not None else {"default": profile()}
-        self.session_config = next(iter(self.profiles.values()))
+        plugin_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(plugin_module)
+        self.profiles = profiles or {"default": profile()}
+        self.session_profile = next(iter(self.profiles.values()))
+        self.config = FakeConfig(tools, framework_tools)
         self.context = SimpleNamespace(
             astrbot_config_mgr=SimpleNamespace(confs=self.profiles),
-            get_config=Mock(side_effect=lambda umo=None: self.session_config),
+            get_config=lambda umo=None: self.session_profile,
         )
-        self.plugin = self.plugin_module.Main(self.context, self.config)
+        self.plugin = plugin_module.Main(self.context, self.config)
 
     async def start(self, **kwargs):
         self.load(**kwargs)
         await self.plugin.initialize()
 
-    async def mount(self, func_tool=None):
-        req = FakeRequest(func_tool)
-        await self.plugin.mount_search_tools(event(), req)
+    async def request(self, *existing, platform="aiocqhttp", system_prompt=""):
+        """Run the hook on a request that already has the named tools."""
+        pool = FakeToolSet(FakeTool(name) for name in existing) if existing else None
+        req = FakeRequest(pool, system_prompt)
+        await self.plugin.mount_search_tools(event(platform), req)
         return req
 
-    def native(self, *names):
-        return FakeToolSet([self.classes[name]() for name in names])
-
-    # Discovery and the configuration page
-
-    async def test_constructor_does_no_discovery(self):
-        self.load(selected=["web_search_exa"])
-        self.modules[RUNTIME_SEARCH].apply_web_search.assert_not_called()
-        self.assertEqual(self.config.schema["tools"]["options"], [])
-        self.config.save_config_async.assert_not_awaited()
-
-    async def test_initialize_lists_native_tools_and_marks_defaults(self):
-        await self.start()
+    def marked(self):
         field = self.config.schema["tools"]
-        self.assertEqual(field["options"], sorted(ALL_TOOL_NAMES))
-        marked = {
+        return {
             name
-            for name, subtitle in zip(field["options"], field["subtitles"])
+            for name, subtitle in zip(field["options"], field["subtitles"], strict=True)
             if subtitle.startswith("框架已挂载")
         }
-        self.assertEqual(marked, set(PROVIDER_TOOLS["tavily"]))
-        self.assertEqual(self.config["tools"], sorted(PROVIDER_TOOLS["tavily"]))
-        self.assertEqual(
-            self.config["_framework_tools"], sorted(PROVIDER_TOOLS["tavily"])
-        )
 
-    async def test_tool_classes_are_looked_up_once(self):
-        await self.start(selected=["web_search_exa"])
-        created = []
-        exa = self.classes["web_search_exa"]
-        exa.__init__ = lambda self: created.append(self)
-        for _ in range(3):
-            await self.mount()
-        # One instance per mounted request, none for rediscovery.
-        self.assertEqual(len(created), 3)
+    # The settings page
 
-    async def test_every_default_provider_is_marked(self):
+    async def test_settings_page_lists_the_tools_and_marks_the_default_engine(self):
         await self.start()
-        for provider, names in PROVIDER_TOOLS.items():
-            with self.subTest(provider=provider):
-                self.profiles["default"] = self.session_config = profile(provider)
-                req = await self.mount(self.native(*names))
-                self.assertEqual(self.config["_framework_tools"], sorted(names))
-                self.assertEqual(req.func_tool.names(), list(names))
+        self.assertEqual(self.config.schema["tools"]["options"], ALL_TOOLS)
+        self.assertEqual(self.marked(), set(DEFAULT_TOOLS["tavily"]))
+        self.assertIn("A search tool", self.config.schema["tools"]["subtitles"][0])
 
-    async def test_profiles_with_different_engines_mark_nothing(self):
+    async def test_a_tool_is_marked_only_if_every_search_profile_mounts_it(self):
         await self.start(
-            configs={"a": profile("tavily"), "b": profile("exa")},
-            selected=["web_search_tavily", "web_search_exa"],
-        )
-        self.assertEqual(self.config["_framework_tools"], [])
-        for provider in ("tavily", "exa"):
-            with self.subTest(provider=provider):
-                self.session_config = profile(provider)
-                pool = self.native(PROVIDER_TOOLS[provider][0])
-                original = pool.tools[0]
-                req = await self.mount(pool)
-                self.assertEqual(
-                    set(req.func_tool.names()), {"web_search_tavily", "web_search_exa"}
-                )
-                self.assertIs(req.func_tool.get_tool(original.name), original)
-
-    async def test_profiles_without_native_search_are_ignored_for_marks(self):
-        await self.start(
-            configs={
+            profiles={
                 "a": profile("tavily"),
-                "off": profile("exa", enabled=False),
+                "b": profile("tavily"),
+                "off": profile("exa", search=False),
                 "dify": profile("exa", runtime="dify"),
             }
         )
-        self.assertEqual(
-            self.config["_framework_tools"], sorted(PROVIDER_TOOLS["tavily"])
-        )
+        self.assertEqual(self.marked(), set(DEFAULT_TOOLS["tavily"]))
+        self.profiles["b"]["provider_settings"]["websearch_provider"] = "exa"
+        await self.request()
+        self.assertEqual(self.marked(), set())
 
-    async def test_search_enabled_follows_the_native_runtime_settings(self):
-        self.load()
-        enabled = self.plugin_module._search_enabled
-        self.assertTrue(enabled(profile()))
-        self.assertFalse(enabled(profile(enabled=False)))
-        self.assertFalse(enabled(profile(runtime="dify")))
-        # The configuration shape used before v4.30.0 is not recognised.
-        self.assertFalse(
-            enabled(
-                {
-                    "agent_runner": {"runner_type": "local"},
-                    "provider_settings": {"web_search": True},
-                }
-            )
-        )
-        for malformed in (None, [], {"agent": "astrbot", "provider_settings": {}}):
-            self.assertFalse(enabled(malformed))
-
-    # Selection handling
-
-    async def test_unchecked_default_tool_is_checked_again(self):
+    async def test_marks_follow_the_default_engine_without_asking_every_request(self):
         await self.start()
-        self.config["tools"] = []
-        await self.mount(self.native(*PROVIDER_TOOLS["tavily"]))
-        self.assertEqual(self.config["tools"], sorted(PROVIDER_TOOLS["tavily"]))
+        asked = self.apply_web_search.call_count
+        await self.request()
+        await self.request()
+        self.assertEqual(self.apply_web_search.call_count, asked)
 
-    async def test_former_default_is_unchecked_when_the_engine_changes(self):
-        await self.start(selected=["web_search_brave"])
-        self.profiles["default"] = self.session_config = profile("exa")
-        await self.mount(self.native(*PROVIDER_TOOLS["exa"]))
-        self.assertEqual(
-            self.config["tools"], ["web_search_brave", *sorted(PROVIDER_TOOLS["exa"])]
+        self.profiles["default"]["provider_settings"]["websearch_provider"] = "exa"
+        await self.request()
+        self.assertEqual(self.marked(), set(DEFAULT_TOOLS["exa"]))
+
+    async def test_nothing_is_marked_when_no_profile_uses_native_search(self):
+        await self.start(profiles={"default": profile(search=False)})
+        self.assertEqual(self.config.schema["tools"]["options"], ALL_TOOLS)
+        self.assertEqual(self.marked(), set())
+
+    # Upgrading from 1.1.0 or earlier
+
+    async def test_tools_checked_automatically_by_old_versions_are_unchecked_once(self):
+        await self.start(
+            tools=["web_search_exa", "web_search_tavily", "tavily_extract_web_page"],
+            framework_tools=["web_search_tavily", "tavily_extract_web_page"],
         )
+        self.assertEqual(self.config["tools"], ["web_search_exa"])
+        self.assertEqual(self.config["_framework_tools"], [])
+        self.config.save_config_async.assert_awaited_once()
 
-    async def test_malformed_selection_is_normalised(self):
-        await self.start(selected=["web_search_exa", "web_search_exa", None, {}, 42])
-        self.assertEqual(
-            self.config["tools"], ["web_search_exa", *sorted(PROVIDER_TOOLS["tavily"])]
-        )
-        self.config["tools"] = "web_search_exa"
-        req = await self.mount()
-        self.assertIsNone(req.func_tool.get_tool("web_search_exa"))
-
-    async def test_unknown_selected_name_is_kept_but_not_mounted(self):
-        await self.start(selected=["removed_tool"])
-        req = await self.mount()
-        self.assertIn("removed_tool", self.config["tools"])
-        self.assertIsNone(req.func_tool.get_tool("removed_tool"))
-
-    async def test_unchanged_selection_is_not_saved_again(self):
-        await self.start(selected=["web_search_exa"])
-        self.config.save_config_async.reset_mock()
-        for _ in range(3):
-            await self.mount()
+    async def test_the_selection_is_never_rewritten_afterwards(self):
+        await self.start(tools=["web_search_tavily", "web_search_exa"])
+        await self.request(*DEFAULT_TOOLS["tavily"])
+        self.assertEqual(self.config["tools"], ["web_search_tavily", "web_search_exa"])
         self.config.save_config_async.assert_not_awaited()
 
     # Mounting
 
-    async def test_selected_tool_is_added_next_to_the_default_engine(self):
-        await self.start(selected=["web_search_exa"])
-        pool = self.native(*PROVIDER_TOOLS["tavily"])
-        defaults = list(pool.tools)
-        other = FakeTool("another_plugin_tool")
-        pool.add_tool(other)
-        req = FakeRequest(pool)
-        untouched = req.prompt, req.system_prompt, req.contexts, req.conversation
+    async def test_a_selected_tool_is_mounted_beside_what_the_request_has(self):
+        await self.start(tools=["web_search_exa"])
+        req = FakeRequest(FakeToolSet(FakeTool(name) for name in ("a", "b")))
+        pool, before = req.func_tool, list(req.func_tool.tools)
         await self.plugin.mount_search_tools(event(), req)
 
         self.assertIs(req.func_tool, pool)
-        self.assertEqual(
-            req.func_tool.names(),
-            [*PROVIDER_TOOLS["tavily"], "another_plugin_tool", "web_search_exa"],
-        )
-        for tool in (*defaults, other):
-            self.assertIs(req.func_tool.get_tool(tool.name), tool)
-        self.assertIsInstance(
-            req.func_tool.get_tool("web_search_exa"), self.classes["web_search_exa"]
-        )
-        self.assertEqual(
-            (req.prompt, req.system_prompt, req.contexts, req.conversation), untouched
-        )
+        self.assertEqual(req.func_tool.tools[:2], before)
+        self.assertIsInstance(req.func_tool.tools[2], self.classes["web_search_exa"])
+        self.assertEqual((req.prompt, req.system_prompt), ("question", ""))
 
-    async def test_marked_tool_is_added_when_the_request_lacks_it(self):
-        await self.start(selected=["web_search_exa"])
-        self.session_config = profile("exa")
-        req = await self.mount(self.native(*PROVIDER_TOOLS["exa"]))
-        self.assertEqual(
-            set(req.func_tool.names()),
-            {*PROVIDER_TOOLS["exa"], *PROVIDER_TOOLS["tavily"]},
-        )
+    async def test_a_tool_the_request_already_has_is_left_alone(self):
+        await self.start(tools=["web_search_tavily", "web_search_exa"])
+        req = FakeRequest(FakeToolSet([FakeTool("web_search_tavily")]))
+        original = req.func_tool.tools[0]
+        await self.plugin.mount_search_tools(event(), req)
+        self.assertIs(req.func_tool.get_tool("web_search_tavily"), original)
+        self.assertEqual(req.func_tool.names(), ["web_search_tavily", "web_search_exa"])
 
-    async def test_each_request_gets_its_own_tool_instance(self):
-        await self.start(selected=["web_search_exa"])
-        first = (await self.mount()).func_tool.get_tool("web_search_exa")
-        second = (await self.mount()).func_tool.get_tool("web_search_exa")
+    async def test_a_request_without_tools_gets_a_tool_pool(self):
+        await self.start(tools=["web_search_exa"])
+        self.assertEqual((await self.request()).func_tool.names(), ["web_search_exa"])
+
+    async def test_each_request_gets_its_own_instance(self):
+        await self.start(tools=["web_search_exa"])
+        first = (await self.request()).func_tool.tools[0]
+        second = (await self.request()).func_tool.tools[0]
         self.assertIsNot(first, second)
 
-    async def test_nothing_is_mounted_without_native_search(self):
-        await self.start(selected=["web_search_exa"])
-        for config in (profile(enabled=False), profile(runtime="dify"), {}, None):
-            with self.subTest(config=config):
-                self.session_config = config
-                self.assertIsNone((await self.mount()).func_tool)
+    async def test_nothing_is_mounted_unless_the_session_uses_native_search(self):
+        await self.start(tools=["web_search_exa"])
+        for session_profile in (profile(search=False), profile(runtime="dify"), {}):
+            with self.subTest(profile=session_profile):
+                self.session_profile = session_profile
+                self.assertIsNone((await self.request()).func_tool)
 
-    async def test_nothing_selected_leaves_the_request_alone(self):
-        await self.start(configs={"default": profile(enabled=False)})
-        self.session_config = profile()
-        self.assertIsNone((await self.mount()).func_tool)
+    async def test_a_missing_runtime_setting_means_the_native_agent(self):
+        await self.start(tools=["web_search_exa"])
+        self.session_profile = {"provider_settings": {"web_search": True}}
+        self.assertEqual((await self.request()).func_tool.names(), ["web_search_exa"])
 
-    # Failure handling
+    async def test_names_the_framework_does_not_have_are_ignored(self):
+        await self.start(tools=["gone", None, {"a": 1}, "web_search_exa"])
+        self.assertEqual((await self.request()).func_tool.names(), ["web_search_exa"])
+        self.config["tools"] = []
+        self.assertIsNone((await self.request()).func_tool)
 
-    async def test_missing_runtime_keeps_the_selection_and_logs_once(self):
+    # WebChat citations
+
+    async def test_webchat_is_told_to_cite_a_mounted_tool(self):
         await self.start(
-            layout="missing", selected=["web_search_exa"], locked=["web_search_tavily"]
+            profiles={"default": profile("firecrawl")}, tools=["web_search_exa"]
         )
+        req = await self.request(
+            "web_search_firecrawl", platform="webchat", system_prompt="Be kind."
+        )
+        self.assertEqual(req.system_prompt, "Be kind." + CITATION)
+
+    async def test_citation_instructions_are_not_added_twice_or_elsewhere(self):
+        await self.start(tools=["web_search_exa"])
+        req = await self.request(
+            platform="webchat", system_prompt="Be kind." + CITATION
+        )
+        self.assertEqual(req.system_prompt, "Be kind." + CITATION)
+        req = await self.request(platform="aiocqhttp", system_prompt="Be kind.")
+        self.assertEqual(req.system_prompt, "Be kind.")
+
+    async def test_the_framework_is_not_asked_when_nothing_was_mounted(self):
+        await self.start(tools=["web_search_tavily"])
+        await self.request("web_search_tavily", platform="webchat")
+        self.citation_instructions.assert_not_called()
+
+    # Framework changes
+
+    async def test_without_the_tools_module_the_plugin_loads_and_stays_idle(self):
+        await self.start(tools=["web_search_exa"], framework=False)
+        self.logger.error.assert_called_once()
         for _ in range(3):
-            self.assertIsNone((await self.mount()).func_tool)
+            self.assertIsNone((await self.request()).func_tool)
+        self.logger.error.assert_called_once()
         self.assertEqual(self.config["tools"], ["web_search_exa"])
-        self.assertEqual(self.config["_framework_tools"], ["web_search_tavily"])
-        self.config.save_config_async.assert_not_awaited()
-        self.logger.error.assert_called_once()
+        self.assertEqual(self.config.schema["tools"]["options"], [])
 
-    async def test_failing_default_lookup_still_mounts_and_keeps_marks(self):
-        self.load(selected=["web_search_exa", "web_search_tavily"])
-        self.config["_framework_tools"] = ["web_search_tavily"]
-        self.modules[RUNTIME_SEARCH].apply_web_search.side_effect = TypeError(
-            "signature changed"
-        )
+    async def test_a_failing_registration_costs_only_marks_and_citations(self):
+        self.load(tools=["web_search_exa"])
+        self.apply_web_search.side_effect = TypeError("signature changed")
         await self.plugin.initialize()
-        for _ in range(2):
-            req = await self.mount()
-            self.assertIsNotNone(req.func_tool.get_tool("web_search_exa"))
-        self.assertEqual(self.config["_framework_tools"], ["web_search_tavily"])
-        self.assertEqual(self.config["tools"], ["web_search_exa", "web_search_tavily"])
-        self.logger.error.assert_called_once()
+        self.assertEqual(self.config.schema["tools"]["options"], ALL_TOOLS)
+        self.assertEqual(self.marked(), set())
+        for _ in range(3):
+            req = await self.request(platform="webchat")
+            self.assertEqual(req.func_tool.names(), ["web_search_exa"])
+        self.logger.warning.assert_called_once()
+        self.assertEqual(self.apply_web_search.call_count, 1)
+        self.citation_instructions.assert_not_called()
 
-    async def test_save_failure_does_not_stop_mounting(self):
-        self.load(selected=["web_search_exa"])
+    async def test_unreadable_profiles_cost_only_marks_and_citations(self):
+        self.load(tools=["web_search_exa"])
+        del self.context.astrbot_config_mgr
+        await self.plugin.initialize()
+        self.assertEqual(self.config.schema["tools"]["options"], ALL_TOOLS)
+        self.assertEqual(self.marked(), set())
+        for _ in range(3):
+            self.assertEqual(
+                (await self.request()).func_tool.names(), ["web_search_exa"]
+            )
+        self.logger.warning.assert_called_once()
+
+    async def test_failing_citation_instructions_do_not_stop_mounting(self):
+        await self.start(tools=["web_search_exa"])
+        self.citation_instructions.side_effect = AttributeError("renamed")
+        for _ in range(3):
+            req = await self.request(platform="webchat", system_prompt="Be kind.")
+            self.assertEqual(req.func_tool.names(), ["web_search_exa"])
+            self.assertEqual(req.system_prompt, "Be kind.")
+        self.logger.warning.assert_called_once()
+        self.assertEqual(self.citation_instructions.call_count, 1)
+
+    async def test_a_failed_migration_save_does_not_stop_the_plugin(self):
+        self.load(
+            tools=["web_search_exa", "web_search_tavily"],
+            framework_tools=["web_search_tavily"],
+        )
         self.config.save_config_async.side_effect = OSError("read-only")
         await self.plugin.initialize()
-        req = await self.mount()
-        self.assertIsNotNone(req.func_tool.get_tool("web_search_exa"))
-        self.logger.warning.assert_called()
-
-    async def test_session_config_failure_does_not_break_the_request(self):
-        await self.start(selected=["web_search_exa"])
-        self.context.get_config.side_effect = RuntimeError("unavailable")
-        self.assertIsNone((await self.mount()).func_tool)
-        self.logger.warning.assert_called()
+        self.assertEqual(self.config["tools"], ["web_search_exa"])
+        self.assertEqual((await self.request()).func_tool.names(), ["web_search_exa"])
 
 
 if __name__ == "__main__":
